@@ -12,7 +12,8 @@ agent-trace makes each session visible to the others:
   when it starts
 - **Edit footprint** — every file edit is recorded per session
 - **Conflict warnings** — before a session edits a file that another *active*
-  session recently touched, a warning is injected into its context
+  session recently touched, a warning is injected into its context — including
+  when the other session touched the same file in a *different git worktree*
 - **Status view** — `agent-trace status` shows who is working on what, right now
 
 It is deliberately boring technology: **bash + SQLite (WAL mode), no daemon,
@@ -99,12 +100,19 @@ See [docs/codex.md](docs/codex.md) for the recommended Codex CLI setup via
 | `AGENT_TRACE_AGENT` | `claude-code` | agent label recorded for sessions |
 | `AGENT_TRACE_ACTIVE_TTL` | `21600` (6h) | seconds of inactivity before a session stops counting as active |
 
+## Worktree awareness
+
+Edits are matched by exact path **and** by repository identity + repo-relative
+path. All worktrees of a repository share one git *common dir*, which
+agent-trace uses as the repository's identity — so two sessions editing
+`src/auth.ts` in different worktrees of the same repo warn each other, the
+warning noting it happened `in another worktree (<path>)`. Sessions in sibling
+worktrees also see each other at `SessionStart`, in `status`, and in the
+`files` hotspot list. Files outside any git repo fall back to exact-path
+matching.
+
 ## Limitations
 
-- Conflict detection matches **absolute paths**, so two sessions editing the
-  same logical file in *different git worktrees* are not flagged — that
-  scenario is already git's job to merge, and worktree separation is the
-  recommended way to run parallel sessions in the first place.
 - Warnings are advisory (context injection), not blocking. The editing agent
   decides what to do with them.
 

@@ -108,6 +108,49 @@ check "prune runs" "$out" "pruned"
 out=$("$BIN" status --project "$PROJ")
 check "prune with 0 days clears everything" "$out" "no active sessions"
 
+# --- worktree-aware conflict detection ----------------------------------------
+
+WT_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/agent-trace-wt.XXXXXX")
+git init -q "$WT_ROOT/main"
+git -C "$WT_ROOT/main" -c user.name=test -c user.email=test@example.com \
+  commit -q --allow-empty -m init
+git -C "$WT_ROOT/main" worktree add -q "$WT_ROOT/wt" -b wt-branch
+
+payload_edit_at() {  # $1=session $2=cwd $3=file
+  printf '{"session_id":"%s","cwd":"%s","tool_name":"Edit","tool_input":{"file_path":"%s"}}' "$1" "$2" "$3"
+}
+
+echo '{"session_id":"cccc3333-3333","cwd":"'"$WT_ROOT/main"'"}' \
+  | CLAUDE_PROJECT_DIR="$WT_ROOT/main" hook session-start >/dev/null
+out=$(echo '{"session_id":"dddd4444-4444","cwd":"'"$WT_ROOT/wt"'"}' \
+  | CLAUDE_PROJECT_DIR="$WT_ROOT/wt" hook session-start)
+check "session-start in a linked worktree sees the main-worktree session" "$out" "cccc3333"
+
+payload_edit_at cccc3333-3333 "$WT_ROOT/main" "$WT_ROOT/main/src/auth.ts" | hook post-edit
+out=$(payload_edit_at dddd4444-4444 "$WT_ROOT/wt" "$WT_ROOT/wt/src/auth.ts" | hook pre-edit)
+check "pre-edit warns about the same file edited in another worktree" "$out" "cccc3333"
+check "cross-worktree warning says it came from another worktree" "$out" "another worktree"
+check "cross-worktree warning shows the other worktree's path" "$out" "$WT_ROOT/main/src/auth.ts"
+
+out=$(payload_edit_at dddd4444-4444 "$WT_ROOT/wt" "$WT_ROOT/wt/src/other.ts" | hook pre-edit)
+check_empty "a different file in the other worktree does not warn" "$out"
+
+out=$(payload_edit_at cccc3333-3333 "$WT_ROOT/main" "$WT_ROOT/main/src/auth.ts" | hook pre-edit)
+check_empty "your own touches in your own worktree still do not warn" "$out"
+
+out=$("$BIN" status --project "$WT_ROOT/wt")
+check "status --project in one worktree lists sessions from the other" "$out" "cccc3333"
+
+payload_edit_at dddd4444-4444 "$WT_ROOT/wt" "$WT_ROOT/wt/src/auth.ts" | hook post-edit
+out=$("$BIN" files)
+check "hotspots merge the same relative path across worktrees" "$out" "2 active sessions"
+
+out=$("$BIN" check --session dddd4444-4444 --file "$WT_ROOT/wt/src/auth.ts")
+check "generic check matches across worktrees" "$out" "cccc3333"
+
+git -C "$WT_ROOT/main" worktree remove --force "$WT_ROOT/wt" 2>/dev/null
+rm -rf "$WT_ROOT"
+
 echo
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]
