@@ -27,7 +27,7 @@ to stay visible and avoid edit conflicts:
 2. BEFORE editing any file, check for conflicts:
    `agent-trace check --session <ID> --file <path>`
    If it prints anything, another active session recently edited that file —
-   proceed carefully or coordinate first (via agmsg if installed).
+   proceed carefully or coordinate with that session first.
 3. AFTER editing a file, record it:
    `agent-trace touch --session <ID> --file <path>`
 4. To see the whole picture: `agent-trace status --all`

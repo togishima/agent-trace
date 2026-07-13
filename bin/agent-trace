@@ -109,7 +109,7 @@ hook_session_start() {
           'additionalContext',
             'agent-trace: other active sessions in this project:' || char(10)
             || '$(esc "$ctx")' || char(10)
-            || 'Run \`agent-trace status\` for details (files being edited, etc.). Coordinate before editing the same files; you can message them via agmsg if installed.'));"
+            || 'Run \`agent-trace status\` for details (files being edited, etc.). Coordinate before editing the same files.'));"
   fi
 }
 
@@ -161,7 +161,7 @@ hook_pre_edit() {
           'additionalContext',
             'agent-trace WARNING: another active session is editing ' || '$(esc "$file")' || ':' || char(10)
             || '$(esc "$warn")' || char(10)
-            || 'Your edit may conflict with theirs. Consider coordinating (e.g. via agmsg) or checking the file state carefully before and after editing.'));"
+            || 'Your edit may conflict with theirs. Consider coordinating with that session, or check the file state carefully before and after editing.'));"
   fi
 }
 

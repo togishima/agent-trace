@@ -19,10 +19,10 @@ It is deliberately boring technology: **bash + SQLite (WAL mode), no daemon,
 no network, no MCP server**. Integration with Claude Code is pure hooks, so it
 costs zero context tokens until something is actually worth saying.
 
-agent-trace pairs well with [agmsg](https://github.com/fujibee/agmsg), which
-handles the *messaging* side (agents talking to each other). agent-trace
-handles the *awareness* side (who is editing what). Conflict warnings suggest
-coordinating via agmsg when it is installed.
+agent-trace deliberately covers only the *awareness* side (who is editing
+what). If you also want sessions to talk to each other, pair it with any
+agent-to-agent messaging tool — agent-trace has no dependency on, or
+integration with, any particular one.
 
 ## Requirements
 
@@ -65,8 +65,8 @@ A conflict warning looks like this, injected into the editing session's context:
 ```
 agent-trace WARNING: another active session is editing /path/src/auth.ts:
 - [a1b2c3d4] claude-code (branch: feat/login) edited it 12 min ago — intent: refactor the auth module
-Your edit may conflict with theirs. Consider coordinating (e.g. via agmsg) or
-checking the file state carefully before and after editing.
+Your edit may conflict with theirs. Consider coordinating with that session,
+or check the file state carefully before and after editing.
 ```
 
 ## CLI

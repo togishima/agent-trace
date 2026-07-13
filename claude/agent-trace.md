@@ -13,4 +13,4 @@ If the user passed arguments, interpret them:
 - `$ARGUMENTS` containing a file path → run `__BIN__ files <path>` to show who touched it
 - "prune" → run `__BIN__ prune`
 
-Keep the summary short. If another session is editing files this session also needs, suggest coordinating via agmsg (if installed).
+Keep the summary short. If another session is editing files this session also needs, suggest coordinating with that session before proceeding.
