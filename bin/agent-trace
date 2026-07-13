@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   cwd         TEXT,
   branch      TEXT,
   intent      TEXT,
+  repo        TEXT,
   started_at  INTEGER,
   last_seen   INTEGER,
   ended_at    INTEGER
@@ -44,11 +45,24 @@ CREATE TABLE IF NOT EXISTS touches (
   session_id TEXT NOT NULL,
   file       TEXT NOT NULL,
   op         TEXT,
-  ts         INTEGER
+  ts         INTEGER,
+  repo       TEXT,
+  rel_path   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_touches_file ON touches(file, ts);
 CREATE INDEX IF NOT EXISTS idx_touches_session ON touches(session_id, ts);
 SQL
+  # migrate databases created before worktree support (v0.1.0)
+  local cols
+  cols=$(sq "SELECT group_concat(name) FROM pragma_table_info('touches');")
+  case ",$cols," in *,repo,*) ;; *)
+    sq "ALTER TABLE touches ADD COLUMN repo TEXT; ALTER TABLE touches ADD COLUMN rel_path TEXT;" ;;
+  esac
+  cols=$(sq "SELECT group_concat(name) FROM pragma_table_info('sessions');")
+  case ",$cols," in *,repo,*) ;; *)
+    sq "ALTER TABLE sessions ADD COLUMN repo TEXT;" ;;
+  esac
+  sq "CREATE INDEX IF NOT EXISTS idx_touches_repo_rel ON touches(repo, rel_path, ts);"
 }
 
 # Read hook payload (JSON on stdin) into a temp file so sqlite can parse it
@@ -68,6 +82,50 @@ git_branch() {
   git -C "$1" branch --show-current 2>/dev/null || true
 }
 
+nearest_dir() {
+  # nearest existing ancestor directory of a path (the path itself may not exist yet)
+  local d="$1"
+  while [ -n "$d" ] && [ ! -d "$d" ]; do d="${d%/*}"; done
+  printf '%s' "${d:-/}"
+}
+
+repo_key() {
+  # identity shared by all worktrees of one repository: the physical path of
+  # the git common dir (each linked worktree's .git points back to it)
+  local dir common
+  dir=$(nearest_dir "$1")
+  common=$(git -C "$dir" rev-parse --git-common-dir 2>/dev/null) || return 0
+  [ -n "$common" ] || return 0
+  case "$common" in /*) ;; *) common="$dir/$common" ;; esac
+  (cd "$common" 2>/dev/null && pwd -P) || printf '%s' "$common"
+}
+
+file_repo_info() {
+  # sets REPO (repo identity) and REL (path relative to the worktree root)
+  # for absolute file path $1; both empty when the file is not in a git repo
+  REPO=""; REL=""
+  local dir top
+  dir=$(nearest_dir "${1%/*}")
+  top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || return 0
+  [ -n "$top" ] || return 0
+  case "$1" in
+    "$top"/*) REL="${1#"$top"/}" ;;
+    *) return 0 ;;
+  esac
+  REPO=$(repo_key "$dir")
+  [ -n "$REPO" ] || REL=""
+}
+
+touch_match_clause() {
+  # SQL condition matching touches of the same logical file as $1:
+  # exact path, or same repo-relative path in any worktree of the same repo
+  local m="t.file = '$(esc "$1")'"
+  if [ -n "$REPO" ]; then
+    m="($m OR (t.repo = '$(esc "$REPO")' AND t.rel_path = '$(esc "$REL")'))"
+  fi
+  printf '%s' "$m"
+}
+
 active_clause() {
   # SQL condition for "session is active"
   printf '%s' "ended_at IS NULL AND last_seen > strftime('%s','now') - $ACTIVE_TTL"
@@ -78,21 +136,24 @@ active_clause() {
 
 hook_session_start() {
   read_payload
-  local sid cwd project branch
+  local sid cwd project branch repo
   sid=$(jget session_id)
   cwd=$(jget cwd)
   [ -n "$sid" ] || exit 0
   project="${CLAUDE_PROJECT_DIR:-$cwd}"
   branch=$(git_branch "$cwd")
+  repo=$(repo_key "$cwd")
 
-  sq "INSERT INTO sessions(session_id, agent, project_dir, cwd, branch, started_at, last_seen)
+  sq "INSERT INTO sessions(session_id, agent, project_dir, cwd, branch, repo, started_at, last_seen)
       VALUES ('$(esc "$sid")', '$(esc "$AGENT_NAME")', '$(esc "$project")',
-              '$(esc "$cwd")', '$(esc "$branch")', strftime('%s','now'), strftime('%s','now'))
+              '$(esc "$cwd")', '$(esc "$branch")', '$(esc "$repo")',
+              strftime('%s','now'), strftime('%s','now'))
       ON CONFLICT(session_id) DO UPDATE SET
         last_seen = strftime('%s','now'), ended_at = NULL,
-        branch = excluded.branch, cwd = excluded.cwd;"
+        branch = excluded.branch, cwd = excluded.cwd, repo = excluded.repo;"
 
-  # Tell the new session who else is working in this project right now.
+  # Tell the new session who else is working in this project right now —
+  # including sessions in other worktrees of the same repository.
   local ctx
   ctx=$(sq "SELECT group_concat(
               '- [' || substr(session_id,1,8) || '] ' || coalesce(agent,'?')
@@ -100,7 +161,8 @@ hook_session_start() {
               || coalesce(nullif(substr(intent,1,120),''),'(intent not yet known)'),
               char(10))
             FROM sessions
-            WHERE project_dir = '$(esc "$project")'
+            WHERE (project_dir = '$(esc "$project")'
+                   OR ('$(esc "$repo")' != '' AND repo = '$(esc "$repo")'))
               AND session_id != '$(esc "$sid")'
               AND $(active_clause);")
   if [ -n "$ctx" ]; then
@@ -120,9 +182,10 @@ hook_user_prompt() {
   [ -n "$sid" ] || exit 0
   cwd=$(jget cwd)
   # Capture the first prompt as the session's intent; keep sessions fresh.
-  sq "INSERT INTO sessions(session_id, agent, project_dir, cwd, started_at, last_seen)
+  sq "INSERT INTO sessions(session_id, agent, project_dir, cwd, repo, started_at, last_seen)
       VALUES ('$(esc "$sid")', '$(esc "$AGENT_NAME")',
               '$(esc "${CLAUDE_PROJECT_DIR:-$cwd}")', '$(esc "$cwd")',
+              '$(esc "$(repo_key "$cwd")")',
               strftime('%s','now'), strftime('%s','now'))
       ON CONFLICT(session_id) DO UPDATE SET last_seen = strftime('%s','now');
       UPDATE sessions SET intent = substr(json_extract(readfile('$PAYLOAD'), '\$.prompt'), 1, 500)
@@ -143,15 +206,19 @@ hook_pre_edit() {
   sid=$(jget session_id)
   file=$(edited_file_from_payload)
   [ -n "$sid" ] && [ -n "$file" ] || exit 0
+  file_repo_info "$file"
 
   local warn
   warn=$(sq "SELECT group_concat(line, char(10)) FROM (
                SELECT '- [' || substr(s.session_id,1,8) || '] ' || coalesce(s.agent,'?')
                  || ' (branch: ' || coalesce(nullif(s.branch,''),'?') || ') edited it '
-                 || ((strftime('%s','now') - max(t.ts)) / 60) || ' min ago — intent: '
+                 || ((strftime('%s','now') - max(t.ts)) / 60) || ' min ago'
+                 || coalesce(' in another worktree ('
+                      || max(CASE WHEN t.file != '$(esc "$file")' THEN t.file END) || ')', '')
+                 || ' — intent: '
                  || coalesce(nullif(substr(s.intent,1,120),''),'(unknown)') AS line
                FROM touches t JOIN sessions s ON s.session_id = t.session_id
-               WHERE t.file = '$(esc "$file")'
+               WHERE $(touch_match_clause "$file")
                  AND s.session_id != '$(esc "$sid")'
                  AND $(active_clause)
                GROUP BY s.session_id);")
@@ -171,10 +238,12 @@ hook_post_edit() {
   sid=$(jget session_id)
   file=$(edited_file_from_payload)
   [ -n "$sid" ] && [ -n "$file" ] || exit 0
+  file_repo_info "$file"
   local tool
   tool=$(jget tool_name)
-  sq "INSERT INTO touches(session_id, file, op, ts)
-      VALUES ('$(esc "$sid")', '$(esc "$file")', '$(esc "$tool")', strftime('%s','now'));
+  sq "INSERT INTO touches(session_id, file, op, ts, repo, rel_path)
+      VALUES ('$(esc "$sid")', '$(esc "$file")', '$(esc "$tool")', strftime('%s','now'),
+              '$(esc "$REPO")', '$(esc "$REL")');
       UPDATE sessions SET last_seen = strftime('%s','now') WHERE session_id = '$(esc "$sid")';"
 }
 
@@ -208,11 +277,12 @@ cmd_register() {
   arg_required session "$session"
   [ -n "$project" ] || project=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || echo "$cwd")
   [ -n "$branch" ] || branch=$(git_branch "$project")
-  sq "INSERT INTO sessions(session_id, agent, project_dir, cwd, branch, intent, started_at, last_seen)
+  sq "INSERT INTO sessions(session_id, agent, project_dir, cwd, branch, intent, repo, started_at, last_seen)
       VALUES ('$(esc "$session")', '$(esc "$agent")', '$(esc "$project")', '$(esc "$cwd")',
-              '$(esc "$branch")', '$(esc "$intent")', strftime('%s','now'), strftime('%s','now'))
+              '$(esc "$branch")', '$(esc "$intent")', '$(esc "$(repo_key "$project")")',
+              strftime('%s','now'), strftime('%s','now'))
       ON CONFLICT(session_id) DO UPDATE SET
-        last_seen = strftime('%s','now'), ended_at = NULL,
+        last_seen = strftime('%s','now'), ended_at = NULL, repo = excluded.repo,
         intent = CASE WHEN excluded.intent != '' THEN excluded.intent ELSE sessions.intent END;"
   echo "registered: $session ($agent) in $project"
 }
@@ -229,8 +299,10 @@ cmd_touch() {
   done
   arg_required session "$session"; arg_required file "$file"
   file=$(abspath "$file")
-  sq "INSERT INTO touches(session_id, file, op, ts)
-      VALUES ('$(esc "$session")', '$(esc "$file")', '$(esc "$op")', strftime('%s','now'));
+  file_repo_info "$file"
+  sq "INSERT INTO touches(session_id, file, op, ts, repo, rel_path)
+      VALUES ('$(esc "$session")', '$(esc "$file")', '$(esc "$op")', strftime('%s','now'),
+              '$(esc "$REPO")', '$(esc "$REL")');
       UPDATE sessions SET last_seen = strftime('%s','now') WHERE session_id = '$(esc "$session")';"
 }
 
@@ -245,12 +317,16 @@ cmd_check() {
   done
   arg_required file "$file"
   file=$(abspath "$file")
+  file_repo_info "$file"
   sq "SELECT '[' || substr(s.session_id,1,8) || '] ' || coalesce(s.agent,'?')
         || ' (branch: ' || coalesce(nullif(s.branch,''),'?') || ') '
-        || ((strftime('%s','now') - max(t.ts)) / 60) || ' min ago — '
+        || ((strftime('%s','now') - max(t.ts)) / 60) || ' min ago'
+        || coalesce(' in another worktree ('
+             || max(CASE WHEN t.file != '$(esc "$file")' THEN t.file END) || ')', '')
+        || ' — '
         || coalesce(nullif(substr(s.intent,1,120),''),'(unknown intent)')
       FROM touches t JOIN sessions s ON s.session_id = t.session_id
-      WHERE t.file = '$(esc "$file")'
+      WHERE $(touch_match_clause "$file")
         AND s.session_id != '$(esc "$session")'
         AND $(active_clause)
       GROUP BY s.session_id;"
@@ -289,7 +365,13 @@ cmd_status() {
   local where; where=$(active_clause)
   if [ "$all" -eq 0 ]; then
     [ -n "$project" ] || project=$(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")
-    where="$where AND project_dir = '$(esc "$project")'"
+    # match by directory, or by repo identity so worktree siblings show up too
+    local rkey; rkey=$(repo_key "$project")
+    if [ -n "$rkey" ]; then
+      where="$where AND (project_dir = '$(esc "$project")' OR repo = '$(esc "$rkey")')"
+    else
+      where="$where AND project_dir = '$(esc "$project")'"
+    fi
   fi
   local rows
   rows=$(sq "SELECT session_id FROM sessions WHERE $where ORDER BY last_seen DESC;")
@@ -316,17 +398,23 @@ cmd_files() {
   local file="${1:-}"
   if [ -n "$file" ]; then
     file=$(abspath "$file")
+    file_repo_info "$file"
     sq "SELECT '[' || substr(s.session_id,1,8) || '] ' || coalesce(s.agent,'?')
           || ' ' || t.op || ' ' || datetime(t.ts,'unixepoch','localtime')
+          || CASE WHEN t.file != '$(esc "$file")' THEN ' (' || t.file || ')' ELSE '' END
           || ' — ' || coalesce(nullif(substr(s.intent,1,100),''),'(unknown intent)')
         FROM touches t JOIN sessions s ON s.session_id = t.session_id
-        WHERE t.file = '$(esc "$file")' ORDER BY t.ts DESC LIMIT 50;"
+        WHERE $(touch_match_clause "$file") ORDER BY t.ts DESC LIMIT 50;"
   else
     # files touched by 2+ active sessions — the current conflict hotspots
-    sq "SELECT t.file || '  (' || count(DISTINCT t.session_id) || ' active sessions)'
+    # (same repo-relative path in different worktrees counts as one file)
+    sq "SELECT min(t.file) || '  (' || count(DISTINCT t.session_id) || ' active sessions)'
         FROM touches t JOIN sessions s ON s.session_id = t.session_id
         WHERE $(active_clause)
-        GROUP BY t.file HAVING count(DISTINCT t.session_id) > 1
+        GROUP BY CASE WHEN coalesce(t.repo,'') != ''
+                      THEN 'r|' || t.repo || '|' || t.rel_path
+                      ELSE 'f|' || t.file END
+        HAVING count(DISTINCT t.session_id) > 1
         ORDER BY max(t.ts) DESC;"
   fi
 }
