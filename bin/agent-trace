@@ -1,0 +1,396 @@
+#!/usr/bin/env bash
+# agent-trace — session visibility & file-conflict warnings for parallel AI coding agents
+# Requires: bash, sqlite3 (>= 3.38 for JSON functions)
+set -euo pipefail
+
+VERSION="0.1.0"
+AGENT_TRACE_HOME="${AGENT_TRACE_HOME:-$HOME/.agents/agent-trace}"
+DB="$AGENT_TRACE_HOME/trace.db"
+# Sessions with no activity for this many seconds are considered inactive (default: 6h)
+ACTIVE_TTL="${AGENT_TRACE_ACTIVE_TTL:-21600}"
+AGENT_NAME="${AGENT_TRACE_AGENT:-claude-code}"
+
+# ---------------------------------------------------------------- helpers
+
+sq() {
+  # .timeout sets busy_timeout without printing anything (PRAGMA would echo its value)
+  sqlite3 -batch -cmd '.timeout 3000' "$DB" "$1"
+}
+
+esc() {
+  # escape single quotes for SQL string literals
+  local q="'"
+  printf '%s' "${1//$q/$q$q}"
+}
+
+init_db() {
+  mkdir -p "$AGENT_TRACE_HOME"
+  sqlite3 -batch "$DB" >/dev/null <<'SQL'
+PRAGMA journal_mode=WAL;
+PRAGMA busy_timeout=3000;
+CREATE TABLE IF NOT EXISTS sessions (
+  session_id  TEXT PRIMARY KEY,
+  agent       TEXT,
+  project_dir TEXT,
+  cwd         TEXT,
+  branch      TEXT,
+  intent      TEXT,
+  started_at  INTEGER,
+  last_seen   INTEGER,
+  ended_at    INTEGER
+);
+CREATE TABLE IF NOT EXISTS touches (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  file       TEXT NOT NULL,
+  op         TEXT,
+  ts         INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_touches_file ON touches(file, ts);
+CREATE INDEX IF NOT EXISTS idx_touches_session ON touches(session_id, ts);
+SQL
+}
+
+# Read hook payload (JSON on stdin) into a temp file so sqlite can parse it
+# with readfile() — no shell-escaping issues regardless of content.
+read_payload() {
+  PAYLOAD=$(mktemp "${TMPDIR:-/tmp}/agent-trace.XXXXXX")
+  trap 'rm -f "$PAYLOAD"' EXIT
+  cat > "$PAYLOAD"
+}
+
+jget() {
+  # extract a field from the payload; empty string if missing
+  sq "SELECT coalesce(json_extract(readfile('$PAYLOAD'), '\$.$1'), '');"
+}
+
+git_branch() {
+  git -C "$1" branch --show-current 2>/dev/null || true
+}
+
+active_clause() {
+  # SQL condition for "session is active"
+  printf '%s' "ended_at IS NULL AND last_seen > strftime('%s','now') - $ACTIVE_TTL"
+}
+
+# ---------------------------------------------------------------- hook handlers
+# Each reads Claude Code hook JSON on stdin. Output (if any) is hook JSON.
+
+hook_session_start() {
+  read_payload
+  local sid cwd project branch
+  sid=$(jget session_id)
+  cwd=$(jget cwd)
+  [ -n "$sid" ] || exit 0
+  project="${CLAUDE_PROJECT_DIR:-$cwd}"
+  branch=$(git_branch "$cwd")
+
+  sq "INSERT INTO sessions(session_id, agent, project_dir, cwd, branch, started_at, last_seen)
+      VALUES ('$(esc "$sid")', '$(esc "$AGENT_NAME")', '$(esc "$project")',
+              '$(esc "$cwd")', '$(esc "$branch")', strftime('%s','now'), strftime('%s','now'))
+      ON CONFLICT(session_id) DO UPDATE SET
+        last_seen = strftime('%s','now'), ended_at = NULL,
+        branch = excluded.branch, cwd = excluded.cwd;"
+
+  # Tell the new session who else is working in this project right now.
+  local ctx
+  ctx=$(sq "SELECT group_concat(
+              '- [' || substr(session_id,1,8) || '] ' || coalesce(agent,'?')
+              || ' (branch: ' || coalesce(nullif(branch,''),'?') || ') — '
+              || coalesce(nullif(substr(intent,1,120),''),'(intent not yet known)'),
+              char(10))
+            FROM sessions
+            WHERE project_dir = '$(esc "$project")'
+              AND session_id != '$(esc "$sid")'
+              AND $(active_clause);")
+  if [ -n "$ctx" ]; then
+    sq "SELECT json_object('hookSpecificOutput', json_object(
+          'hookEventName', 'SessionStart',
+          'additionalContext',
+            'agent-trace: other active sessions in this project:' || char(10)
+            || '$(esc "$ctx")' || char(10)
+            || 'Run \`agent-trace status\` for details (files being edited, etc.). Coordinate before editing the same files; you can message them via agmsg if installed.'));"
+  fi
+}
+
+hook_user_prompt() {
+  read_payload
+  local sid cwd
+  sid=$(jget session_id)
+  [ -n "$sid" ] || exit 0
+  cwd=$(jget cwd)
+  # Capture the first prompt as the session's intent; keep sessions fresh.
+  sq "INSERT INTO sessions(session_id, agent, project_dir, cwd, started_at, last_seen)
+      VALUES ('$(esc "$sid")', '$(esc "$AGENT_NAME")',
+              '$(esc "${CLAUDE_PROJECT_DIR:-$cwd}")', '$(esc "$cwd")',
+              strftime('%s','now'), strftime('%s','now'))
+      ON CONFLICT(session_id) DO UPDATE SET last_seen = strftime('%s','now');
+      UPDATE sessions SET intent = substr(json_extract(readfile('$PAYLOAD'), '\$.prompt'), 1, 500)
+      WHERE session_id = '$(esc "$sid")'
+        AND (intent IS NULL OR intent = '');"
+}
+
+edited_file_from_payload() {
+  sq "SELECT coalesce(
+        json_extract(readfile('$PAYLOAD'), '\$.tool_input.file_path'),
+        json_extract(readfile('$PAYLOAD'), '\$.tool_input.notebook_path'),
+        '');"
+}
+
+hook_pre_edit() {
+  read_payload
+  local sid file
+  sid=$(jget session_id)
+  file=$(edited_file_from_payload)
+  [ -n "$sid" ] && [ -n "$file" ] || exit 0
+
+  local warn
+  warn=$(sq "SELECT group_concat(line, char(10)) FROM (
+               SELECT '- [' || substr(s.session_id,1,8) || '] ' || coalesce(s.agent,'?')
+                 || ' (branch: ' || coalesce(nullif(s.branch,''),'?') || ') edited it '
+                 || ((strftime('%s','now') - max(t.ts)) / 60) || ' min ago — intent: '
+                 || coalesce(nullif(substr(s.intent,1,120),''),'(unknown)') AS line
+               FROM touches t JOIN sessions s ON s.session_id = t.session_id
+               WHERE t.file = '$(esc "$file")'
+                 AND s.session_id != '$(esc "$sid")'
+                 AND $(active_clause)
+               GROUP BY s.session_id);")
+  if [ -n "$warn" ]; then
+    sq "SELECT json_object('hookSpecificOutput', json_object(
+          'hookEventName', 'PreToolUse',
+          'additionalContext',
+            'agent-trace WARNING: another active session is editing ' || '$(esc "$file")' || ':' || char(10)
+            || '$(esc "$warn")' || char(10)
+            || 'Your edit may conflict with theirs. Consider coordinating (e.g. via agmsg) or checking the file state carefully before and after editing.'));"
+  fi
+}
+
+hook_post_edit() {
+  read_payload
+  local sid file
+  sid=$(jget session_id)
+  file=$(edited_file_from_payload)
+  [ -n "$sid" ] && [ -n "$file" ] || exit 0
+  local tool
+  tool=$(jget tool_name)
+  sq "INSERT INTO touches(session_id, file, op, ts)
+      VALUES ('$(esc "$sid")', '$(esc "$file")', '$(esc "$tool")', strftime('%s','now'));
+      UPDATE sessions SET last_seen = strftime('%s','now') WHERE session_id = '$(esc "$sid")';"
+}
+
+hook_session_end() {
+  read_payload
+  local sid
+  sid=$(jget session_id)
+  [ -n "$sid" ] || exit 0
+  sq "UPDATE sessions SET ended_at = strftime('%s','now') WHERE session_id = '$(esc "$sid")';"
+}
+
+# ---------------------------------------------------------------- generic API
+# For agents without hooks (Codex, Gemini CLI, scripts): explicit flags.
+
+arg_required() {
+  [ -n "$2" ] || { echo "agent-trace: --$1 is required" >&2; exit 1; }
+}
+
+cmd_register() {
+  local session="" agent="$AGENT_NAME" project="" branch="" intent="" cwd="$PWD"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --session) session="$2"; shift 2 ;;
+      --agent)   agent="$2";   shift 2 ;;
+      --project) project="$2"; shift 2 ;;
+      --branch)  branch="$2";  shift 2 ;;
+      --intent)  intent="$2";  shift 2 ;;
+      *) echo "agent-trace register: unknown option $1" >&2; exit 1 ;;
+    esac
+  done
+  arg_required session "$session"
+  [ -n "$project" ] || project=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || echo "$cwd")
+  [ -n "$branch" ] || branch=$(git_branch "$project")
+  sq "INSERT INTO sessions(session_id, agent, project_dir, cwd, branch, intent, started_at, last_seen)
+      VALUES ('$(esc "$session")', '$(esc "$agent")', '$(esc "$project")', '$(esc "$cwd")',
+              '$(esc "$branch")', '$(esc "$intent")', strftime('%s','now'), strftime('%s','now'))
+      ON CONFLICT(session_id) DO UPDATE SET
+        last_seen = strftime('%s','now'), ended_at = NULL,
+        intent = CASE WHEN excluded.intent != '' THEN excluded.intent ELSE sessions.intent END;"
+  echo "registered: $session ($agent) in $project"
+}
+
+cmd_touch() {
+  local session="" file="" op="edit"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --session) session="$2"; shift 2 ;;
+      --file)    file="$2";    shift 2 ;;
+      --op)      op="$2";      shift 2 ;;
+      *) echo "agent-trace touch: unknown option $1" >&2; exit 1 ;;
+    esac
+  done
+  arg_required session "$session"; arg_required file "$file"
+  file=$(abspath "$file")
+  sq "INSERT INTO touches(session_id, file, op, ts)
+      VALUES ('$(esc "$session")', '$(esc "$file")', '$(esc "$op")', strftime('%s','now'));
+      UPDATE sessions SET last_seen = strftime('%s','now') WHERE session_id = '$(esc "$session")';"
+}
+
+cmd_check() {
+  local session="" file=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --session) session="$2"; shift 2 ;;
+      --file)    file="$2";    shift 2 ;;
+      *) echo "agent-trace check: unknown option $1" >&2; exit 1 ;;
+    esac
+  done
+  arg_required file "$file"
+  file=$(abspath "$file")
+  sq "SELECT '[' || substr(s.session_id,1,8) || '] ' || coalesce(s.agent,'?')
+        || ' (branch: ' || coalesce(nullif(s.branch,''),'?') || ') '
+        || ((strftime('%s','now') - max(t.ts)) / 60) || ' min ago — '
+        || coalesce(nullif(substr(s.intent,1,120),''),'(unknown intent)')
+      FROM touches t JOIN sessions s ON s.session_id = t.session_id
+      WHERE t.file = '$(esc "$file")'
+        AND s.session_id != '$(esc "$session")'
+        AND $(active_clause)
+      GROUP BY s.session_id;"
+}
+
+cmd_end() {
+  local session=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --session) session="$2"; shift 2 ;;
+      *) echo "agent-trace end: unknown option $1" >&2; exit 1 ;;
+    esac
+  done
+  arg_required session "$session"
+  sq "UPDATE sessions SET ended_at = strftime('%s','now') WHERE session_id = '$(esc "$session")';"
+}
+
+abspath() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *)  printf '%s/%s\n' "$PWD" "$1" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- views
+
+cmd_status() {
+  local all=0 project=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --all)     all=1; shift ;;
+      --project) project="$2"; shift 2 ;;
+      *) echo "agent-trace status: unknown option $1" >&2; exit 1 ;;
+    esac
+  done
+  local where; where=$(active_clause)
+  if [ "$all" -eq 0 ]; then
+    [ -n "$project" ] || project=$(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")
+    where="$where AND project_dir = '$(esc "$project")'"
+  fi
+  local rows
+  rows=$(sq "SELECT session_id FROM sessions WHERE $where ORDER BY last_seen DESC;")
+  if [ -z "$rows" ]; then
+    echo "no active sessions."
+    return 0
+  fi
+  local sid
+  while IFS= read -r sid; do
+    sq "SELECT '[' || substr(session_id,1,8) || '] ' || coalesce(agent,'?')
+          || '  project: ' || project_dir
+          || '  branch: ' || coalesce(nullif(branch,''),'?')
+          || '  last active: ' || ((strftime('%s','now') - last_seen) / 60) || ' min ago'
+          || char(10) || '  intent: ' || coalesce(nullif(substr(intent,1,200),''),'(unknown)')
+        FROM sessions WHERE session_id = '$(esc "$sid")';"
+    sq "SELECT '  edited: ' || file || '  (' || ((strftime('%s','now') - max(ts)) / 60) || ' min ago, ' || count(*) || 'x)'
+        FROM touches WHERE session_id = '$(esc "$sid")'
+        GROUP BY file ORDER BY max(ts) DESC LIMIT 10;"
+    echo
+  done <<< "$rows"
+}
+
+cmd_files() {
+  local file="${1:-}"
+  if [ -n "$file" ]; then
+    file=$(abspath "$file")
+    sq "SELECT '[' || substr(s.session_id,1,8) || '] ' || coalesce(s.agent,'?')
+          || ' ' || t.op || ' ' || datetime(t.ts,'unixepoch','localtime')
+          || ' — ' || coalesce(nullif(substr(s.intent,1,100),''),'(unknown intent)')
+        FROM touches t JOIN sessions s ON s.session_id = t.session_id
+        WHERE t.file = '$(esc "$file")' ORDER BY t.ts DESC LIMIT 50;"
+  else
+    # files touched by 2+ active sessions — the current conflict hotspots
+    sq "SELECT t.file || '  (' || count(DISTINCT t.session_id) || ' active sessions)'
+        FROM touches t JOIN sessions s ON s.session_id = t.session_id
+        WHERE $(active_clause)
+        GROUP BY t.file HAVING count(DISTINCT t.session_id) > 1
+        ORDER BY max(t.ts) DESC;"
+  fi
+}
+
+cmd_prune() {
+  local days="${1:-7}"
+  sq "DELETE FROM touches WHERE ts <= strftime('%s','now') - $days * 86400;
+      DELETE FROM sessions WHERE last_seen <= strftime('%s','now') - $days * 86400;
+      VACUUM;"
+  echo "pruned records older than $days days."
+}
+
+# ---------------------------------------------------------------- main
+
+usage() {
+  cat <<EOF
+agent-trace $VERSION — session visibility & file-conflict warnings for parallel AI coding agents
+
+Usage:
+  agent-trace status [--all|--project DIR]   show active sessions and what they edit
+  agent-trace files [FILE]                   who touched FILE / list conflict hotspots
+  agent-trace prune [DAYS]                   delete records older than DAYS (default 7)
+
+Generic API (for agents without hooks, e.g. Codex):
+  agent-trace register --session ID [--agent NAME] [--project DIR] [--intent TEXT]
+  agent-trace touch    --session ID --file PATH [--op OP]
+  agent-trace check    --file PATH [--session ID]
+  agent-trace end      --session ID
+
+Claude Code hook entry points (read hook JSON on stdin):
+  agent-trace hook session-start | user-prompt | pre-edit | post-edit | session-end
+
+Environment:
+  AGENT_TRACE_HOME        data dir (default: ~/.agents/agent-trace)
+  AGENT_TRACE_AGENT       agent label recorded for sessions (default: claude-code)
+  AGENT_TRACE_ACTIVE_TTL  seconds of inactivity before a session counts as inactive (default: 21600)
+EOF
+}
+
+main() {
+  local cmd="${1:-}"
+  [ $# -gt 0 ] && shift || true
+  case "$cmd" in
+    hook)
+      init_db
+      case "${1:-}" in
+        session-start) hook_session_start ;;
+        user-prompt)   hook_user_prompt ;;
+        pre-edit)      hook_pre_edit ;;
+        post-edit)     hook_post_edit ;;
+        session-end)   hook_session_end ;;
+        *) echo "agent-trace hook: unknown event '${1:-}'" >&2; exit 1 ;;
+      esac ;;
+    register) init_db; cmd_register "$@" ;;
+    touch)    init_db; cmd_touch "$@" ;;
+    check)    init_db; cmd_check "$@" ;;
+    end)      init_db; cmd_end "$@" ;;
+    status)   init_db; cmd_status "$@" ;;
+    files)    init_db; cmd_files "$@" ;;
+    prune)    init_db; cmd_prune "$@" ;;
+    --version|-v) echo "agent-trace $VERSION" ;;
+    ""|--help|-h|help) usage ;;
+    *) echo "agent-trace: unknown command '$cmd'" >&2; usage >&2; exit 1 ;;
+  esac
+}
+
+main "$@"
